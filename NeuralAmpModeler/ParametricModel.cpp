@@ -6,9 +6,11 @@
 #define nam pnamcore
 #include "../ParametricCore/NAM/get_dsp.h"
 #include "../ParametricCore/NAM/wavenet/hyper_a2.h"
+#include "../ParametricCore/NAM/kernel_weight_smoothing.h"
 #undef nam
 
 #include <algorithm>
+#include <limits>
 #include <array>
 #include <cmath>
 
@@ -68,9 +70,20 @@ public:
       mSelected = selected;
       ApplyControls(mSelected);
       mModels[mSelected]->Reset(mExternalSampleRate, GetMaxBufferSize());
+      ConfigureSmoothing(mSelected,mExternalSampleRate);
     }
-    ApplyControls(mSelected);
-    mModels[mSelected]->process(input, output, frames);
+    int offset=0;
+    while (offset<frames) {
+      if (mCooldown[mSelected]==0 && ApplyControls(mSelected))
+        mCooldown[mSelected]=mUpdateInterval[mSelected];
+      int count=frames-offset;
+      if(mCooldown[mSelected]>0) count=std::min(count,mCooldown[mSelected]);
+      NAM_SAMPLE* in=input[0]+offset;
+      NAM_SAMPLE* out=output[0]+offset;
+      mModels[mSelected]->process(&in,&out,count);
+      mCooldown[mSelected]=std::max(0,mCooldown[mSelected]-count);
+      offset+=count;
+    }
   }
 
   void Reset(double sampleRate, int maxBlockSize) override
@@ -84,6 +97,7 @@ public:
         continue;
       ApplyControls(index);
       mModels[index]->Reset(sampleRate, maxBlockSize);
+      ConfigureSmoothing(index,sampleRate);
     }
   }
 
@@ -101,18 +115,31 @@ public:
   }
 
 private:
-  void ApplyControls(size_t index)
+  void ConfigureSmoothing(size_t index,double sampleRate) {
+    const double modelRate=mModels[index]->GetExpectedSampleRate();
+    const double rate=std::isfinite(modelRate)&&modelRate>0?modelRate:sampleRate;
+    mUpdateInterval[index]=std::isfinite(rate)&&rate>0&&rate<1.e7?std::max(1,static_cast<int>(std::lround(.1*rate))):4800;
+    mCooldown[index]=0;
+    if(auto* smooth=dynamic_cast<pnamcore::kernel_weight_smoothing::WeightSmoothingControl*>(mModels[index].get()))
+      smooth->ConfigureKernelSmoothing(mUpdateInterval[index],2);
+    else mUpdateInterval[index]=0; // keep other architectures on their existing control-update path
+  }
+  bool ApplyControls(size_t index)
   {
     auto& target = *mControlTargets[index];
     const auto current = target.GetParams();
     const auto& values = mState->values;
-    if (!std::equal(current.begin(), current.end(), values.begin(), values.end()))
+    if (!std::equal(current.begin(), current.end(), values.begin(), values.end())) {
       target.SetParams(values);
+      return true;
+    }
+    return false;
   }
 
   std::array<std::unique_ptr<pnamcore::DSP>, 2> mModels;
   std::array<pnamcore::IParametricControl*, 2> mControlTargets {};
   std::shared_ptr<ParametricRenderState> mState;
+  std::array<int,2> mCooldown{},mUpdateInterval{};
   std::atomic<size_t> mRequestedSize {0};
   size_t mSelected = 0;
 };
@@ -149,10 +176,11 @@ std::unique_ptr<nam::DSP> LoadParametricModel(const nlohmann::json& file, const 
     throw std::runtime_error("Invalid NAM architecture.");
   const std::string architecture = model.at("architecture").get<std::string>();
   if (architecture != "HyperWaveNet" && architecture != "HyperA2" &&
+      architecture != "ParametricSlimmableContainer" && architecture != "FiLMA2" &&
       architecture != "ConcatWaveNet" && architecture != "ConcatLSTM")
     return {};
 
-  const bool hasSizes = architecture == "HyperA2";
+  const bool hasSizes = architecture == "HyperA2" || architecture == "ParametricSlimmableContainer";
   auto state = std::make_shared<ParametricRenderState>();
   state->models[0] = hasSizes ? pnamcore::wavenet::SelectHyperA2Branch(model, false) : model;
   auto main = pnamcore::get_dsp(state->models[0], pnamcore::DspLoadOptions {false});
