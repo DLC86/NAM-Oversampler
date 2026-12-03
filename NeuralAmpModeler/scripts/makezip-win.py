@@ -115,6 +115,7 @@ def main():
         files = [
             (vst3, bundle_name + ".vst3"),
             (app, bundle_name + "_x64.exe"),
+            (os.path.join(projectpath, "installer", "ThirdPartyNotices.txt"), None),
         ]
 
     zipname = get_archive_name(projectpath, "win", "demo" if demo == 1 else "full")

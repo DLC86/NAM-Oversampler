@@ -44,7 +44,7 @@ jobs:
           # while GitHub is still indexing a newly created draft.
           endpoint="repos/$GITHUB_REPOSITORY/releases/467798301"
           gh api "$endpoint" >/tmp/release.json
-          jq -e --arg sha "$GITHUB_SHA" '.draft == true and .tag_name == "v2.3.5" and (.target_commitish == "3a46b5313df03f48cdab085bbaa9f669700e0b46" or .target_commitish == $sha)' /tmp/release.json
+          jq -e --arg sha "$GITHUB_SHA" '.draft == true and .tag_name == "v2.3.5" and (.target_commitish == "d391201166953295337e97ad58ad7b5630c206cc" or .target_commitish == $sha)' /tmp/release.json
           gh api --method PATCH "$endpoint" -f target_commitish="$GITHUB_SHA" >/tmp/release.json
           upload_url=$(jq -er '.upload_url | select(type == "string" and length > 0)' /tmp/release.json)
           echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
@@ -90,65 +90,18 @@ jobs:
         ./download-prebuilt-libs.sh
       shell: bash
 
-    - name: Get Archive Name macOS
-      id: mac_archivename_step
-      if: matrix.os == 'macos-15'
-      run: |
-        ARCHIVE_NAME=`python3 iPlug2/Scripts/get_archive_name.py ${{env.PROJECT_DIR}} mac full`
-        echo "archive_name=$ARCHIVE_NAME" >> $GITHUB_OUTPUT
-      shell: bash
-
+    # Use the same zip distributions as the successful 2.3.4 release.
     - name: Build macOS
       if: matrix.os == 'macos-15'
-      run: |
-        cd ${{env.PROJECT_DIR}}/scripts
-        ./makedist-mac.sh full installer
+      working-directory: NeuralAmpModeler/scripts
+      run: ./makedist-mac.sh full zip
       shell: bash
 
     - name: Build Linux VST3
       if: matrix.os == 'ubuntu-latest'
-      id: linux_build_step
-      run: |
-        cd ${{env.PROJECT_DIR}}/scripts
-        bash ./makedist-linux.sh
-        ZIP_PATH="$(find ../build-linux/out -maxdepth 1 -name '*-linux-vst3.zip' -print -quit)"
-        test -n "$ZIP_PATH"
-        echo "zip_path=$ZIP_PATH" >> $GITHUB_OUTPUT
-        echo "zip_name=$(basename "$ZIP_PATH")" >> $GITHUB_OUTPUT
+      working-directory: NeuralAmpModeler/scripts
+      run: bash ./makedist-linux.sh
       shell: bash
-
-    - name: Upload Linux VST3 release asset
-      if: matrix.os == 'ubuntu-latest'
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-      with:
-        upload_url: ${{needs.create_release.outputs.upload_url}}
-        asset_path: ${{steps.linux_build_step.outputs.zip_path}}
-        asset_name: ${{steps.linux_build_step.outputs.zip_name}}
-        asset_content_type: application/zip
-
-    - name: Upload mac DSYMs release asset
-      if: matrix.os == 'macos-15'
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-      with:
-        upload_url: ${{needs.create_release.outputs.upload_url}}
-        asset_path: ${{env.PROJECT_DIR}}/${{matrix.build_dir}}/out/${{steps.mac_archivename_step.outputs.archive_name}}-dSYMs.zip
-        asset_name: ${{steps.mac_archivename_step.outputs.archive_name}}-dSYMs.zip
-        asset_content_type: application/zip
-
-    - name: Upload mac dmg release asset
-      if: matrix.os == 'macos-15'
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-      with:
-        upload_url: ${{needs.create_release.outputs.upload_url}}
-        asset_path: ${{env.PROJECT_DIR}}/${{matrix.build_dir}}/out/${{steps.mac_archivename_step.outputs.archive_name}}.dmg
-        asset_name: ${{steps.mac_archivename_step.outputs.archive_name}}.dmg
-        asset_content_type: application/octet-stream
 
     - name: Add msbuild to PATH (Windows)
       if: matrix.os == 'windows-2022'
@@ -161,39 +114,45 @@ jobs:
         python-version: '3.x'
         architecture: 'x64'
 
-    - name: Get Archive Name Windows
-      id: win_archivename_step
-      if: matrix.os == 'windows-2022'
-      run: |
-        ARCHIVE_NAME=`python.exe iPlug2/Scripts/get_archive_name.py ${{env.PROJECT_DIR}} win full`
-        echo "archive_name=$ARCHIVE_NAME" >> $GITHUB_OUTPUT
-      shell: bash
-
     - name: Build Windows
       if: matrix.os == 'windows-2022'
+      working-directory: NeuralAmpModeler/scripts
       run: |
-        cd ${{env.PROJECT_DIR}}\scripts
-        .\makedist-win.bat full installer
+        .\makedist-win.bat full zip
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       shell: pwsh
 
-    - name: Upload Windows pdb release asset
-      if: matrix.os == 'windows-2022'
-      uses: actions/upload-release-asset@v1
+    - name: Validate distribution archive
+      id: distribution
+      shell: bash
       env:
-        GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
-      with:
-        upload_url: ${{needs.create_release.outputs.upload_url}}
-        asset_path: ${{env.PROJECT_DIR}}/${{matrix.build_dir}}/out/${{steps.win_archivename_step.outputs.archive_name}}-pdbs.zip
-        asset_name: ${{steps.win_archivename_step.outputs.archive_name}}-pdbs.zip
-        asset_content_type: application/zip
+        BUILD_DIR: ${{matrix.build_dir}}
+        EXT: ${{matrix.os}}
+      run: |
+        set -euo pipefail
+        case "$EXT" in
+          windows-2022) pattern='*-win.zip' ;;
+          macos-15) pattern='*-mac.zip' ;;
+          ubuntu-latest) pattern='*-linux-vst3.zip' ;;
+          *) exit 1 ;;
+        esac
+        out="NeuralAmpModeler/$BUILD_DIR/out"
+        ls -la "$out"
+        archive=$(find "$out" -maxdepth 1 -type f -name "$pattern" -print -quit)
+        test -n "$archive"
+        test -s "$archive"
+        python -m zipfile -t "$archive"
+        # Require a nonempty VST3 binary, not just an empty bundle.
+        python -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert any(x.file_size>0 and (x.filename.lower().endswith((".vst3",".so")) or ".vst3/contents/macos/" in x.filename.lower() or ".vst3/contents/x86_64-win/" in x.filename.lower()) for x in z.infolist()), "VST3 binary missing from archive"' "$archive"
+        echo "path=$archive" >> "$GITHUB_OUTPUT"
+        echo "name=$(basename "$archive" | tr ' ' '.')" >> "$GITHUB_OUTPUT"
 
-    - name: Upload Windows zip release asset
-      if: matrix.os == 'windows-2022'
+    - name: Upload distribution to existing draft
       uses: actions/upload-release-asset@v1
       env:
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
       with:
         upload_url: ${{needs.create_release.outputs.upload_url}}
-        asset_path: ${{env.PROJECT_DIR}}/${{matrix.build_dir}}/out/${{steps.win_archivename_step.outputs.archive_name}}.zip
-        asset_name: ${{steps.win_archivename_step.outputs.archive_name}}.zip
+        asset_path: ${{steps.distribution.outputs.path}}
+        asset_name: ${{steps.distribution.outputs.name}}
         asset_content_type: application/zip
