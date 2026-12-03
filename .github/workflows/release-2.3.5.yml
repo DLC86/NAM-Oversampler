@@ -20,38 +20,10 @@ env:
   ARTIFACT_NAME: NAM On Steroids
 
 jobs:
-  create_release:
-    name: Create release
-    runs-on: ubuntu-latest
-    outputs:
-      upload_url: ${{steps.create_release.outputs.upload_url}}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-        with:
-          submodules: recursive
-
-      - name: Create or reuse draft 2.3.5 for this exact main commit
-        id: create_release
-        env:
-          GH_TOKEN: ${{secrets.GITHUB_TOKEN}}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          grep -q '^#define PLUG_VERSION_STR "2.3.5"$' NeuralAmpModeler/config.h
-          # Reuse the already-created draft by ID, avoiding tag lookup
-          # while GitHub is still indexing a newly created draft.
-          endpoint="repos/$GITHUB_REPOSITORY/releases/467798301"
-          gh api "$endpoint" >/tmp/release.json
-          jq -e --arg sha "$GITHUB_SHA" '.draft == true and .tag_name == "v2.3.5" and (.target_commitish == "d391201166953295337e97ad58ad7b5630c206cc" or .target_commitish == $sha)' /tmp/release.json
-          gh api --method PATCH "$endpoint" -f target_commitish="$GITHUB_SHA" >/tmp/release.json
-          upload_url=$(jq -er '.upload_url | select(type == "string" and length > 0)' /tmp/release.json)
-          echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
-
   build:
     name: Build
-    needs: create_release
+    permissions:
+      contents: read
     runs-on: ${{matrix.os}}
     strategy:
       fail-fast: false
@@ -147,12 +119,74 @@ jobs:
         echo "path=$archive" >> "$GITHUB_OUTPUT"
         echo "name=$(basename "$archive" | tr ' ' '.')" >> "$GITHUB_OUTPUT"
 
-    - name: Upload distribution to existing draft
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+    - name: Save validated distribution
+      uses: actions/upload-artifact@v7
       with:
-        upload_url: ${{needs.create_release.outputs.upload_url}}
-        asset_path: ${{steps.distribution.outputs.path}}
-        asset_name: ${{steps.distribution.outputs.name}}
-        asset_content_type: application/zip
+        name: distribution-${{matrix.os}}
+        path: ${{steps.distribution.outputs.path}}
+        if-no-files-found: error
+
+  upload_release:
+    name: Upload all successful builds to draft
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Check out main build commit
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+
+    - name: Download validated distributions
+      uses: actions/download-artifact@v7
+      with:
+        pattern: distribution-*
+        path: distributions
+
+    - name: Verify draft and upload distributions
+      env:
+        GH_TOKEN: ${{secrets.GITHUB_TOKEN}}
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$GITHUB_REF" = refs/heads/main
+        grep -q '^#define PLUG_VERSION_STR "2.3.5"$' NeuralAmpModeler/config.h
+        endpoint="repos/$GITHUB_REPOSITORY/releases/467798301"
+        gh api "$endpoint" >release.json
+        # GitHub can report its temporary untagged-* identifier for a draft.
+        jq '{id,name,tag_name,draft,target_commitish}' release.json
+        jq -e '.id == 467798301 and .draft == true and .name == "NAM On Steroids v2.3.5" and (.tag_name == "v2.3.5" or .tag_name == "untagged-82e6f7d6efab171b294a")' release.json
+        old_target=$(jq -er '.target_commitish' release.json)
+        git merge-base --is-ancestor "$old_target" "$GITHUB_SHA"
+        # Require one archive for each successful platform before touching the draft.
+        shopt -s nullglob
+        win=(distributions/distribution-windows-2022/*-win.zip)
+        mac=(distributions/distribution-macos-15/*-mac.zip)
+        linux=(distributions/distribution-ubuntu-latest/*-linux-vst3.zip)
+        test "${#win[@]}" -eq 1
+        test "${#mac[@]}" -eq 1
+        test "${#linux[@]}" -eq 1
+        for archive in "${win[0]}" "${mac[0]}" "${linux[0]}"; do
+          python3 -m zipfile -t "$archive"
+        done
+        # Preserve draft state explicitly and use the exact compiled main SHA.
+        gh api --method PATCH "$endpoint" -f tag_name=v2.3.5 -f target_commitish="$GITHUB_SHA" -F draft=true >release.json
+        jq -e --arg sha "$GITHUB_SHA" '.draft == true and .target_commitish == $sha' release.json
+        for archive in "${win[0]}" "${mac[0]}" "${linux[0]}"; do
+          name=$(basename "$archive" | tr ' ' '.')
+          encoded=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1],safe=""))' "$name")
+          # Replace only this platform's exact archive name if a retry left it in the draft.
+          gh api "$endpoint/assets?per_page=100" >assets.json
+          existing=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' assets.json)
+          if [ -n "$existing" ]; then
+            gh api --method DELETE "$endpoint/assets/$existing" --silent
+          fi
+          curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/zip" \
+            --data-binary "@$archive" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/467798301/assets?name=$encoded" >uploaded.json
+          jq -e --arg name "$name" '.name == $name and .state == "uploaded" and .size > 0' uploaded.json
+        done
+        gh api "$endpoint" --jq '{draft,target_commitish,assets:[.assets[]|{name,size,state}]}'
