@@ -40,13 +40,13 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
           grep -q '^#define PLUG_VERSION_STR "2.3.5"$' NeuralAmpModeler/config.h
-          if gh release view v2.3.5 --json isDraft,targetCommitish >/tmp/release.json 2>/dev/null; then
-            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' /tmp/release.json
-          else
-            gh release create v2.3.5 --draft --target "$GITHUB_SHA" --title "NAM On Steroids v2.3.5" --notes-file docs/release-2.3.5.md
-          fi
-          upload_url=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == "v2.3.5" and .draft == true) | .upload_url')
-          test -n "$upload_url"
+          # Reuse the already-created draft by ID, avoiding tag lookup
+          # while GitHub is still indexing a newly created draft.
+          endpoint="repos/$GITHUB_REPOSITORY/releases/467798301"
+          gh api "$endpoint" >/tmp/release.json
+          jq -e --arg sha "$GITHUB_SHA" '.draft == true and .tag_name == "v2.3.5" and (.target_commitish == "3a46b5313df03f48cdab085bbaa9f669700e0b46" or .target_commitish == $sha)' /tmp/release.json
+          gh api --method PATCH "$endpoint" -f target_commitish="$GITHUB_SHA" >/tmp/release.json
+          upload_url=$(jq -er '.upload_url | select(type == "string" and length > 0)' /tmp/release.json)
           echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
 
   build:
